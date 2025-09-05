@@ -1,0 +1,388 @@
+name: QA Environment Validate & Deployment
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'force-app/**'
+      - 'manifest/package.xml'
+      - 'test-classes.txt'
+
+permissions:
+  pull-requests: write
+  contents: write
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      pr_number: ${{ steps.pr.outputs.number }}
+      outcome: ${{ steps.outcome.outputs.status }}
+      duration: ${{ steps.timer.outputs.duration }}
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Start timer
+        id: start
+        run: echo "ts=$(date +%s)" >> $GITHUB_OUTPUT
+
+      - name: Install GitHub CLI & Salesforce CLI
+        run: |
+          sudo apt-get install -y gh
+          npm install sfdx-cli --global
+
+      - name: Authenticate to QA Org
+        run: |
+          echo "${{ secrets.SFDX_AUTH_URL_QA }}" > authfile
+          sfdx force:auth:sfdxurl:store -f authfile -a QA
+          rm authfile
+
+      - name: Get PR number
+        id: pr
+        run: |
+          PR_NUMBER=$(gh pr list \
+            --repo ${{ github.repository }} \
+            --state merged \
+            --search "${{ github.sha }}" \
+            --json number \
+            --jq '.[0].number')
+          if [ -z "$PR_NUMBER" ]; then
+            echo "number=0" >> $GITHUB_OUTPUT
+          else
+            echo "number=$PR_NUMBER" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mark outcome
+        id: outcome
+        run: echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: End timer
+        id: timer
+        run: |
+          end=$(date +%s)
+          start=${{ steps.start.outputs.ts }}
+          echo "duration=$((end-start))" >> $GITHUB_OUTPUT
+
+  precheck:
+    runs-on: ubuntu-latest
+    needs: setup
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+      reason: ${{ steps.check.outputs.reason }}
+      outcome: ${{ steps.outcome.outputs.status }}
+      duration: ${{ steps.timer.outputs.duration }}
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Start timer
+        id: start
+        run: echo "ts=$(date +%s)" >> $GITHUB_OUTPUT
+
+      - name: Check reviewers & approvals
+        id: check
+        run: |
+          PR_NUMBER=${{ needs.setup.outputs.pr_number }}
+          if [ "$PR_NUMBER" == "0" ]; then
+            echo "proceed=false" >> $GITHUB_OUTPUT
+            echo "reason=❌ No associated PR found" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          APPROVALS=$(gh api repos/${{ github.repository }}/pulls/$PR_NUMBER/reviews \
+            --jq '[.[] | select(.state=="APPROVED")] | unique | length')
+          if [ "$APPROVALS" -lt 1 ]; then
+            echo "proceed=false" >> $GITHUB_OUTPUT
+            echo "reason=❌ No reviewer approval" >> $GITHUB_OUTPUT
+          else
+            echo "proceed=true" >> $GITHUB_OUTPUT
+            echo "reason=✅ Reviewer approval present" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mark outcome
+        id: outcome
+        run: echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: End timer
+        id: timer
+        run: |
+          end=$(date +%s)
+          start=${{ steps.start.outputs.ts }}
+          echo "duration=$((end-start))" >> $GITHUB_OUTPUT
+
+  validate:
+    runs-on: ubuntu-latest
+    needs: precheck
+    if: needs.precheck.outputs.proceed == 'true'
+    outputs:
+      outcome: ${{ steps.validate.outputs.outcome }}
+      details: ${{ steps.validate.outputs.details }}
+      test_level: ${{ steps.extract_tests.outputs.level }}
+      test_classes: ${{ steps.extract_tests.outputs.classes }}
+      duration: ${{ steps.timer.outputs.duration }}
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Start timer
+        id: start
+        run: echo "ts=$(date +%s)" >> $GITHUB_OUTPUT
+
+      - name: Load Test Classes from Config File
+        id: extract_tests
+        run: |
+          if [ ! -f "test-classes.txt" ]; then
+            echo "ℹ️ test-classes.txt not found → Using NoTestRun."
+            echo "level=NoTestRun" >> $GITHUB_OUTPUT
+            echo "classes=" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          CLEAN_LIST=$(sed -E 's/#.*$//; s@//.*$@@' test-classes.txt | tr -d '\r' \
+            | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s/\.cls$//I' \
+            | awk 'length>0' | sort -u)
+
+          FINAL_LIST=""
+          while IFS= read -r NAME; do
+            [ -z "$NAME" ] && continue
+            if [ -f "force-app/main/default/classes/${NAME}.cls" ]; then
+              FINAL_LIST="${FINAL_LIST}${NAME},"
+            else
+              echo "⚠️ Skipping '${NAME}' — not found at force-app/main/default/classes/${NAME}.cls"
+            fi
+          done <<< "$CLEAN_LIST"
+
+          FINAL_LIST="${FINAL_LIST%,}"
+
+          if [ -z "$FINAL_LIST" ]; then
+            echo "⚠️ No valid test classes → Using NoTestRun."
+            echo "level=NoTestRun" >> $GITHUB_OUTPUT
+            echo "classes=" >> $GITHUB_OUTPUT
+          else
+            echo "✅ Using test classes: $FINAL_LIST"
+            echo "level=RunSpecifiedTests" >> $GITHUB_OUTPUT
+            echo "classes=$FINAL_LIST" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Validate Deployment on QA
+        id: validate
+        run: |
+          TEST_LEVEL="${{ steps.extract_tests.outputs.level }}"
+          RUN_TESTS="${{ steps.extract_tests.outputs.classes }}"
+
+          if [ "$TEST_LEVEL" = "RunSpecifiedTests" ] && [ -n "$RUN_TESTS" ]; then
+            sfdx force:source:deploy \
+              --manifest manifest/package.xml \
+              --checkonly \
+              --testlevel RunSpecifiedTests \
+              --runtests "$RUN_TESTS" \
+              --targetusername QA \
+              --json > validate.json || true
+          else
+            sfdx force:source:deploy \
+              --manifest manifest/package.xml \
+              --checkonly \
+              --testlevel NoTestRun \
+              --targetusername QA \
+              --json > validate.json || true
+          fi
+
+          cat validate.json
+          STATUS=$(jq -r '.status' validate.json)
+          ERRORS=$(jq -r '.details.componentFailures[]? | "\(.componentType): \(.fullName) → \(.problem)"' validate.json | head -n 20)
+
+          [ -z "$ERRORS" ] && ERRORS="✅ No errors"
+          if [ "$STATUS" != "0" ]; then
+            echo "outcome=failure" >> $GITHUB_OUTPUT
+            echo "details=$ERRORS" >> $GITHUB_OUTPUT
+            exit 1
+          else
+            echo "outcome=success" >> $GITHUB_OUTPUT
+            echo "details=$ERRORS" >> $GITHUB_OUTPUT
+          fi
+
+      - name: End timer
+        id: timer
+        run: |
+          end=$(date +%s)
+          start=${{ steps.start.outputs.ts }}
+          echo "duration=$((end-start))" >> $GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: validation-log
+          path: validate.json
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: validate
+    if: needs.validate.outputs.outcome == 'success'
+    outputs:
+      outcome: ${{ steps.deploy.outputs.outcome }}
+      details: ${{ steps.deploy.outputs.details }}
+      duration: ${{ steps.timer.outputs.duration }}
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Start timer
+        id: start
+        run: echo "ts=$(date +%s)" >> $GITHUB_OUTPUT
+
+      - name: Deploy to QA
+        id: deploy
+        run: |
+          TEST_LEVEL="${{ needs.validate.outputs.test_level }}"
+          RUN_TESTS="${{ needs.validate.outputs.test_classes }}"
+
+          if [ "$TEST_LEVEL" = "RunSpecifiedTests" ] && [ -n "$RUN_TESTS" ]; then
+            sfdx force:source:deploy \
+              --manifest manifest/package.xml \
+              --testlevel RunSpecifiedTests \
+              --runtests "$RUN_TESTS" \
+              --targetusername QA \
+              --json > deploy.json || true
+          else
+            sfdx force:source:deploy \
+              --manifest manifest/package.xml \
+              --testlevel NoTestRun \
+              --targetusername QA \
+              --json > deploy.json || true
+          fi
+
+          cat deploy.json
+          STATUS=$(jq -r '.status' deploy.json)
+          ERRORS=$(jq -r '.details.componentFailures[]? | "\(.componentType): \(.fullName) → \(.problem)"' deploy.json | head -n 20)
+
+          [ -z "$ERRORS" ] && ERRORS="✅ No errors"
+          if [ "$STATUS" != "0" ]; then
+            echo "outcome=failure" >> $GITHUB_OUTPUT
+            echo "details=$ERRORS" >> $GITHUB_OUTPUT
+            exit 1
+          else
+            echo "outcome=success" >> $GITHUB_OUTPUT
+            echo "details=$ERRORS" >> $GITHUB_OUTPUT
+          fi
+
+      - name: End timer
+        id: timer
+        run: |
+          end=$(date +%s)
+          start=${{ steps.start.outputs.ts }}
+          echo "duration=$((end-start))" >> $GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deployment-log
+          path: deploy.json
+
+  postcheck:
+    runs-on: ubuntu-latest
+    needs: [setup, precheck, validate, deploy]
+    if: always()
+    steps:
+      - name: Summarize & comment on PR
+        run: |
+          PR_NUMBER=${{ needs.setup.outputs.pr_number }}
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          fmt_time() {
+            local T=$1
+            if [ -z "$T" ]; then echo ""; return
+            fi
+            if [ $T -lt 60 ]; then
+              echo "${T}s"
+            else
+              echo "$((T/60))m $((T%60))s"
+            fi
+          }
+
+          # --- Setup ---
+          if [ "${{ needs.setup.result }}" = "success" ]; then
+            SETUP="✅"
+          elif [ "${{ needs.setup.result }}" = "failure" ]; then
+            SETUP="❌"
+          else
+            SETUP="⏭️ Skipped"
+          fi
+          SETUP_TIME=$(fmt_time "${{ needs.setup.outputs.duration }}")
+
+          # --- Precheck ---
+          if [ "${{ needs.precheck.result }}" = "success" ]; then
+            PRECHECK="✅"
+          elif [ "${{ needs.precheck.result }}" = "failure" ]; then
+            PRECHECK="❌"
+          else
+            PRECHECK="⏭️ Skipped"
+          fi
+          PRECHECK_TIME=$(fmt_time "${{ needs.precheck.outputs.duration }}")
+
+          # --- Validation ---
+          if [ "${{ needs.validate.outputs.outcome }}" = "success" ]; then
+            VALIDATION="✅"
+          elif [ "${{ needs.validate.result }}" = "failure" ]; then
+            VALIDATION="❌"
+          else
+            VALIDATION="⏭️ Skipped"
+          fi
+          VALIDATION_TIME=$(fmt_time "${{ needs.validate.outputs.duration }}")
+
+          # --- Deployment ---
+          if [ "${{ needs.deploy.outputs.outcome }}" = "success" ]; then
+            DEPLOY="✅"
+          elif [ "${{ needs.deploy.result }}" = "failure" ]; then
+            DEPLOY="❌"
+          else
+            DEPLOY="⏭️ Skipped"
+          fi
+          DEPLOY_TIME=$(fmt_time "${{ needs.deploy.outputs.duration }}")
+
+          # --- Outcome logic ---
+          if [ "$VALIDATION" = "✅" ] && [ "$DEPLOY" = "✅" ]; then
+            OUTCOME="🟢 ![Success](https://img.shields.io/badge/QA%20Deploy-Success-brightgreen?style=for-the-badge&logo=salesforce)"
+            EMOJI="🟢"
+            REASON="✅ Deployment succeeded"
+          elif [ "$VALIDATION" = "❌" ]; then
+            OUTCOME="🟡 ![Validation Failed](https://img.shields.io/badge/QA%20Deploy-Validation_Failed-yellow?style=for-the-badge&logo=salesforce)"
+            EMOJI="🟡"
+            REASON="❌ Validation failed"
+          else
+            OUTCOME="🔴 ![Failure](https://img.shields.io/badge/QA%20Deploy-Failure-critical?style=for-the-badge&logo=salesforce)"
+            EMOJI="🔴"
+            REASON="❌ Deployment failed"
+          fi
+
+          SUMMARY="## $OUTCOME  
+
+          ### $EMOJI QA Deployment Status  
+          | Step       | Status | Duration |  
+          |------------|--------|----------|  
+          | Setup      | $SETUP | $SETUP_TIME |  
+          | Precheck   | $PRECHECK | $PRECHECK_TIME |  
+          | Validation | $VALIDATION | $VALIDATION_TIME |  
+          | Deployment | $DEPLOY | $DEPLOY_TIME |  
+          | Postcheck  | ✅ | ⏱️ |  
+
+          **Reason:** $REASON  
+
+          🔗 [View Logs]($RUN_URL)"
+
+          echo "$SUMMARY" | tee -a $GITHUB_STEP_SUMMARY
+
+          if [ "$PR_NUMBER" != "0" ]; then
+            COMMENT_ID=$(gh api repos/${{ github.repository }}/issues/$PR_NUMBER/comments \
+              --jq '.[] | select(.body | contains("QA Deployment Status")) | .id' | head -n1)
+            if [ -z "$COMMENT_ID" ]; then
+              gh api repos/${{ github.repository }}/issues/$PR_NUMBER/comments \
+                -f body="$SUMMARY"
+            else
+              gh api repos/${{ github.repository }}/issues/comments/$COMMENT_ID \
+                -X PATCH -f body="$SUMMARY"
+            fi
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
